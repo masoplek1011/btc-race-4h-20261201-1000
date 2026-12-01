@@ -32,17 +32,25 @@
 // fixed order of operations; no clock, environment, randomness or network.
 // Time comes only from bar closes. One order per batch at most.
 //
-// Protocol note (found by testing v1 against the live grader): a fill's
-// decided_bar is the bar's TIMESTAMP in ms, not its sequence number, so the
-// bot never uses it for timing. Cadence markers are set from state.seq at the
-// moment an order is decided, and are only committed once the next batch
-// reports that order filled; a rejected order leaves no trace.
+// Protocol notes (both found by testing against the live grader, not assumed):
+// - A fill's decided_bar is the bar's TIMESTAMP in ms, not its sequence
+//   number, so the bot never uses it for timing. Cadence markers are set from
+//   state.seq at the moment an order is decided, and are only committed once
+//   the next batch reports that order filled; a rejected order leaves no trace.
+// - The hello's price_scale is 5, not 8: one price unit is $0.00001, so
+//   CBBTC trades near $59,210, not $59.21. All price/value conversions read
+//   the scales from hello (onHello), never a hardcoded scale. v2 hardcoded
+//   price_scale 8, which made every position look 1,000x smaller than it was,
+//   so every "chunk" sell liquidated the whole position and the core churned
+//   itself to -$41.91 on the dev window. v3 fixes exactly that.
 
-import { runBars, type BarsState, type Batch, type Fill, type OrderInput } from './vendor/makefun-bars.ts';
+import { runBars, type BarsState, type Batch, type Fill, type Hello, type OrderInput } from './vendor/makefun-bars.ts';
 
 const SYMBOL = 'CBBTC';
-const PRICE_SCALE = 1e8; // price ints are USDC * 1e8
-const MICRO = 10_000_000_000n; // qty * price / MICRO = value in micro-USDC
+
+/** Price units per USDC (from hello) and the qty*price divisor for micro-USDC. */
+let priceScale = 1e8;
+let valueDiv = 10_000_000_000n;
 
 const FAST_SPAN = 5;
 const SLOW_SPAN = 21;
@@ -113,9 +121,9 @@ function nextId(prefix: string): string {
   return `${prefix}${orderNo}`;
 }
 
-/** Worth of qty at price, in micro-USDC (integer). */
+/** Worth of qty at price, in micro-USDC (integer): qty*price*10^quote / 10^(qty+price). */
 function worthMicro(qty: bigint, price: bigint): bigint {
-  return (qty * price) / MICRO;
+  return (qty * price) / valueDiv;
 }
 
 /** Commit a filled order: quantities from the fill, cadence markers from the decision batch. */
@@ -125,7 +133,7 @@ function commitFill(fill: Fill, close: number): void {
   if (fill.side === 'buy') {
     if (pending.kind === 'core') {
       coreQty += qty;
-      coreEntry = Number(fill.price) / PRICE_SCALE;
+      coreEntry = Number(fill.price) / priceScale;
       corePeak = close;
     } else {
       sliceQty += qty;
@@ -142,6 +150,15 @@ function commitFill(fill: Fill, close: number): void {
 }
 
 await runBars({
+  onHello(state: BarsState): void {
+    const hello: Hello = state.hello;
+    const sym = hello.symbols.find((s) => s.symbol === SYMBOL);
+    if (sym !== undefined) {
+      priceScale = 10 ** sym.price_scale;
+      valueDiv = 10n ** BigInt(sym.qty_scale + sym.price_scale - hello.capital.quote_scale);
+    }
+  },
+
   onBatch(state: BarsState, batch: Batch): OrderInput[] {
     // 1. Resolve the previous batch's order against this batch's fill report.
     //    A fill commits quantities and cadence markers; a rejection (or no
@@ -150,7 +167,7 @@ await runBars({
     if (pending !== null) {
       const fill = batch.fills.find((f) => f.client_id === pending?.id);
       if (fill !== undefined && fill.status === 'filled' && fill.symbol === SYMBOL) {
-        commitFill(fill, closeNow === null ? coreEntry : Number(closeNow) / PRICE_SCALE);
+        commitFill(fill, closeNow === null ? coreEntry : Number(closeNow) / priceScale);
       } else {
         pending = null;
       }
@@ -160,7 +177,7 @@ await runBars({
     const bar = batch.bars.find((b) => b.symbol === SYMBOL);
     if (bar === undefined || state.warmingUp) return [];
     const price = BigInt(bar.c);
-    const close = Number(price) / PRICE_SCALE;
+    const close = Number(price) / priceScale;
 
     // 3. Step the indicators on this close.
     const prevFast = fast.value;
@@ -190,7 +207,7 @@ await runBars({
       const totalWorth = worthMicro(total, price);
       const sellQty = totalWorth <= CHUNK_WORTH
         ? total
-        : (CHUNK_WORTH * MICRO + price - 1n) / price;
+        : (CHUNK_WORTH * valueDiv + price - 1n) / price;
       const id = nextId('chunk');
       pending = { id, kind: 'chunk', seq: state.seq };
       return [{ side: 'sell', symbol: SYMBOL, qty: sellQty, max_slippage_bps: MAX_SLIPPAGE_BPS, client_id: id }];
