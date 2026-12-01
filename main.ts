@@ -31,8 +31,14 @@
 // Determinism: integer (bigint) amounts everywhere; EMAs in float64 with a
 // fixed order of operations; no clock, environment, randomness or network.
 // Time comes only from bar closes. One order per batch at most.
+//
+// Protocol note (found by testing v1 against the live grader): a fill's
+// decided_bar is the bar's TIMESTAMP in ms, not its sequence number, so the
+// bot never uses it for timing. Cadence markers are set from state.seq at the
+// moment an order is decided, and are only committed once the next batch
+// reports that order filled; a rejected order leaves no trace.
 
-import { runBars, type BarsState, type Batch, type OrderInput } from './vendor/makefun-bars.ts';
+import { runBars, type BarsState, type Batch, type Fill, type OrderInput } from './vendor/makefun-bars.ts';
 
 const SYMBOL = 'CBBTC';
 const PRICE_SCALE = 1e8; // price ints are USDC * 1e8
@@ -86,8 +92,6 @@ const fast = newEma(FAST_SPAN);
 const slow = newEma(SLOW_SPAN);
 const trend = newEma(TREND_SPAN);
 
-/** Previous bar's fast-minus-slow gap, once both EMAs are seeded. */
-let prevGap: number | null = null;
 /** Highest close since the core entry (USDC). */
 let corePeak = 0;
 /** Fill price of the core entry (USDC). */
@@ -95,12 +99,14 @@ let coreEntry = 0;
 /** Quantities held, in qty units (1e8 per CBBTC). */
 let coreQty = 0n;
 let sliceQty = 0n;
-/** Decision bar of the last slice trade (buy or chunk sell). */
+/** Decision batch of the last slice trade (buy or chunk sell). */
 let lastSliceTradeBar = -1_000_000_000;
-/** Decision bar of the current slice's buy. */
+/** Decision batch of the current slice's buy. */
 let sliceBuyBar = -1_000_000_000;
 /** Order counter for client ids (deterministic order). */
 let orderNo = 0;
+/** The one order sent on the previous batch, awaiting its fill report. */
+let pending: { id: string; kind: 'core' | 'slice' | 'chunk' | 'exit'; seq: number } | null = null;
 
 function nextId(prefix: string): string {
   orderNo += 1;
@@ -112,29 +118,41 @@ function worthMicro(qty: bigint, price: bigint): bigint {
   return (qty * price) / MICRO;
 }
 
+/** Commit a filled order: quantities from the fill, cadence markers from the decision batch. */
+function commitFill(fill: Fill, close: number): void {
+  if (pending === null || fill.client_id !== pending.id) return;
+  const qty = BigInt(fill.qty);
+  if (fill.side === 'buy') {
+    if (pending.kind === 'core') {
+      coreQty += qty;
+      coreEntry = Number(fill.price) / PRICE_SCALE;
+      corePeak = close;
+    } else {
+      sliceQty += qty;
+      sliceBuyBar = pending.seq;
+    }
+    lastSliceTradeBar = pending.seq;
+  } else {
+    const fromSlice = sliceQty < qty ? sliceQty : qty;
+    sliceQty -= fromSlice;
+    coreQty -= qty - fromSlice;
+    if (pending.kind === 'chunk') lastSliceTradeBar = pending.seq;
+  }
+  pending = null;
+}
+
 await runBars({
   onBatch(state: BarsState, batch: Batch): OrderInput[] {
-    // 1. Fold in the fills of the orders decided on the previous batch.
-    for (const fill of batch.fills) {
-      if (fill.status !== 'filled' || fill.symbol !== SYMBOL) continue;
-      const qty = BigInt(fill.qty);
-      if (fill.side === 'buy') {
-        if (fill.client_id.startsWith('core')) {
-          coreQty += qty;
-          coreEntry = Number(fill.price) / PRICE_SCALE;
-          const close = state.close(SYMBOL);
-          corePeak = close === null ? coreEntry : Number(close) / PRICE_SCALE;
-        } else if (fill.client_id.startsWith('slice')) {
-          sliceQty += qty;
-          sliceBuyBar = fill.decided_bar;
-        }
-        lastSliceTradeBar = fill.decided_bar;
+    // 1. Resolve the previous batch's order against this batch's fill report.
+    //    A fill commits quantities and cadence markers; a rejection (or no
+    //    report) leaves everything as it was, so the signal retries next bar.
+    const closeNow = state.close(SYMBOL);
+    if (pending !== null) {
+      const fill = batch.fills.find((f) => f.client_id === pending?.id);
+      if (fill !== undefined && fill.status === 'filled' && fill.symbol === SYMBOL) {
+        commitFill(fill, closeNow === null ? coreEntry : Number(closeNow) / PRICE_SCALE);
       } else {
-        // Sell: the chunk comes out of the slice first, then the core.
-        const fromSlice = sliceQty < qty ? sliceQty : qty;
-        sliceQty -= fromSlice;
-        coreQty -= qty - fromSlice;
-        if (fill.client_id.startsWith('chunk')) lastSliceTradeBar = fill.decided_bar;
+        pending = null;
       }
     }
 
@@ -160,7 +178,9 @@ await runBars({
       const trailHit = ((corePeak - close) / corePeak) * 10000 >= TRAIL_BPS;
       const stopHit = ((close / coreEntry) - 1) * 10000 <= -STOP_BPS;
       if (trailHit || stopHit) {
-        return [{ side: 'sell', symbol: SYMBOL, qty: coreQty + sliceQty, max_slippage_bps: MAX_SLIPPAGE_BPS, client_id: nextId('exit') }];
+        const id = nextId('exit');
+        pending = { id, kind: 'exit', seq: state.seq };
+        return [{ side: 'sell', symbol: SYMBOL, qty: coreQty + sliceQty, max_slippage_bps: MAX_SLIPPAGE_BPS, client_id: id }];
       }
     }
 
@@ -171,7 +191,9 @@ await runBars({
       const sellQty = totalWorth <= CHUNK_WORTH
         ? total
         : (CHUNK_WORTH * MICRO + price - 1n) / price;
-      return [{ side: 'sell', symbol: SYMBOL, qty: sellQty, max_slippage_bps: MAX_SLIPPAGE_BPS, client_id: nextId('chunk') }];
+      const id = nextId('chunk');
+      pending = { id, kind: 'chunk', seq: state.seq };
+      return [{ side: 'sell', symbol: SYMBOL, qty: sellQty, max_slippage_bps: MAX_SLIPPAGE_BPS, client_id: id }];
     }
 
     // 6. Core entry: EMA(5) crosses above EMA(21) while the close rides EMA(50).
@@ -183,18 +205,21 @@ await runBars({
         const room = state.cash - SLICE_SIZE;
         if (size > room) size = room;
         if (size >= SLICE_SIZE) {
-          return [{ side: 'buy', symbol: SYMBOL, notional_quote_units: size, max_slippage_bps: MAX_SLIPPAGE_BPS, client_id: nextId('core') }];
+          const id = nextId('core');
+          pending = { id, kind: 'core', seq: state.seq };
+          return [{ side: 'buy', symbol: SYMBOL, notional_quote_units: size, max_slippage_bps: MAX_SLIPPAGE_BPS, client_id: id }];
         }
       }
     }
-    void prevGap;
 
     // 7. Slice buy: the clockwork cycle, from the first bar, no indicator needed.
     if (sliceQty === 0n && state.seq - lastSliceTradeBar >= CYCLE_GAP) {
       let size = SLICE_SIZE;
       if (size > state.cash) size = state.cash;
       if (size >= SLICE_SIZE) {
-        return [{ side: 'buy', symbol: SYMBOL, notional_quote_units: size, max_slippage_bps: MAX_SLIPPAGE_BPS, client_id: nextId('slice') }];
+        const id = nextId('slice');
+        pending = { id, kind: 'slice', seq: state.seq };
+        return [{ side: 'buy', symbol: SYMBOL, notional_quote_units: size, max_slippage_bps: MAX_SLIPPAGE_BPS, client_id: id }];
       }
     }
 
